@@ -17,6 +17,7 @@ representations and the layout engines.
   - [`Object`](#object)
   - [`Edge`](#edge)
   - [`Attributes` and `Style`](#attributes-and-style)
+  - [How attributes are validated and assigned](#how-attributes-are-validated-and-assigned)
   - [Geometry](#geometry)
   - [Sizing: what happens before layout](#sizing-what-happens-before-layout)
   - [Special diagram markers](#special-diagram-markers)
@@ -88,8 +89,10 @@ The IR is also where the **board tree** is established — `layers`, `scenarios`
 ## Stage 3: the graph (`d2graph`)
 
 `d2compiler.compileIR` walks the IR and builds the graph, validating keywords and
-reporting errors with AST ranges. After this stage the diagram has a full logical
-structure, but every box is still at position `nil` with zero size.
+reporting errors with AST ranges (see
+[How attributes are validated and assigned](#how-attributes-are-validated-and-assigned)).
+After this stage the diagram has a full logical structure, but every box is still at
+position `nil` with zero size.
 
 ### `Graph`
 
@@ -241,6 +244,84 @@ Note the distinction that trips people up:
 
 The same split applies to `IconPosition`, and to `WidthAttr`/`HeightAttr` versus the
 `geo.Box` `Width`/`Height`.
+
+### How attributes are validated and assigned
+
+Attributes are validated and moved into `Attributes` fields during **compile** — after the
+IR is fully resolved, and before anything geometric exists. By the time `SetDimensions` or
+a layout engine sees an object, every attribute has already been parsed, range-checked,
+and assigned.
+
+Validation is spread over four packages, each with a distinct job:
+
+| Package                     | Validates                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------ |
+| `d2parser`                  | syntax only                                                                    |
+| `d2ir`                      | structural keyword rules — where a keyword may appear                          |
+| `d2compiler`                | **values**, and assignment into `Attributes` fields                            |
+| `d2plugin` (CLI/tests only) | engine capability — see [LAYOUT.md § Feature flags](./LAYOUT.md#feature-flags) |
+
+**What counts as an attribute** is decided by the tables in `d2ast/keywords.go`:
+`SimpleReservedKeywords`, `StyleKeywords`, `ReservedKeywordHolders`,
+`CompositeReservedKeywords`, `BoardKeywords`, plus the value enumerations `NearConstants`,
+`LabelPositions`, and `TooltipPositions`. Quoting is what separates a keyword from an
+identifier — `f.Name.IsUnquoted()` is threaded through every check, so `"shape"` in quotes
+is still an ordinary object ID.
+
+**`d2ir` enforces placement, not values.** A non-composite reserved keyword must be the
+last part of a key (`d2ir/d2ir.go:947`), `classes` and board keywords must appear at board
+root scope, and quoted and unquoted names are kept distinct when matching fields
+(`d2ir/d2ir.go:811`, `d2ir/pattern.go`).
+
+**`d2compiler/compile.go` does the assignment.** The walk is:
+
+| Function                                                       | Line               | Role                                                                                                                                                                                                     |
+| -------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compileMap`                                                   | 274                | walks an IR map; compiles `shape` **first** (later checks depend on it), then every other field; applies `classes` by re-entering with the class map                                                     |
+| `compileField`                                                 | 346                | the dispatch — a bare style keyword is an error, a simple reserved keyword goes to `compileReserved`, `style` goes to `compileStyle`, anything else is a real child object (`EnsureChild`) and recursion |
+| `compileReserved`                                              | 537                | the per-keyword switch: parse, validate, assign                                                                                                                                                          |
+| `compileLabel` / `compilePosition`                             | 441, 478           | label text and language; `label.near` / `icon.near` / `tooltip.near`                                                                                                                                     |
+| `compileStyle` / `compileStyleField` / `compileStyleFieldInit` | 788, 794, 811      | style keyword membership, then field allocation                                                                                                                                                          |
+| `compileEdge*` / `compileArrowheads`                           | 856, 888, 923, 948 | the same machinery into `Edge.Attributes` and `Src`/`DstArrowhead`                                                                                                                                       |
+| `compileClass` / `compileSQLTable`                             | 1000, 1060         | children become `d2target.Class` / `SQLTable` rows                                                                                                                                                       |
+| `setDefaultShapes`                                             | 1656               | fills an empty `Shape.Value` (`rectangle`, or `text`/`code` for block strings)                                                                                                                           |
+
+`compileReserved` is where "validate and move into a field" literally happens, one keyword
+at a time:
+
+```go
+case "grid-rows":
+    v, err := strconv.Atoi(scalar.ScalarString())
+    if err != nil { c.errorf(scalar, "non-integer grid-rows %#v: %s", ...); return }
+    if v <= 0   { c.errorf(scalar, "grid-rows must be a positive integer: %#v", ...); return }
+    attrs.GridRows = &d2graph.Scalar{}
+    attrs.GridRows.Value = scalar.ScalarString()
+    attrs.GridRows.MapKey = f.LastPrimaryKey()
+```
+
+Note the pattern: the field is a `*Scalar`, so **presence means the user set it**, and
+`MapKey` keeps the backlink to the AST node used for error reporting and by `d2oracle`.
+
+Style values are the one exception to "validation lives in `d2compiler`":
+`compileStyleFieldInit` only allocates the right `Style` field, and the actual checking —
+numeric ranges, color validity, enum membership — is `Style.Apply`
+(`d2graph/d2graph.go:315`).
+
+**Cross-field rules run in a second phase**, after the whole board is compiled, because a
+rule like "`3d` only on rectangles" depends on a `shape` that may be set later in the
+source. `compileBoard` (`d2compiler/compile.go:87`) runs them in order:
+
+- `validateKeys` / `validateKey` (1089, 1098) — shape-dependent rules: `width == height`
+  on circles and squares, `3d` only on square/rectangle/hexagon, `double-border` only on
+  square/rectangle/circle/oval, `constraint` only inside `sql_table`, `image` requires an
+  `icon` and may not have children
+- `validateLabels` (1152), `validateNear` (1170), `validatePositionsCompatibility` (1243),
+  `validateEdges` (1263)
+- `validateBoardLinks` (1296), which runs one level up in `compileIR` once every board
+  exists
+
+Errors do not stop compilation: `c.errorf` (`d2compiler/compile.go:263`) accumulates into a
+`d2parser.ParseError`, so a single pass reports every problem with its source range.
 
 ### Geometry
 
